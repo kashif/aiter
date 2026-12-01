@@ -36,10 +36,12 @@ from .kernels.mamba2_ssd_kernels import (
     MAX_THREADS,
     TILE,
     WAVE,
+    build_bwd_intra,
     build_chunk_cumsum,
     build_chunk_cumsum_staged,
     build_compute_out,
     build_fwd_pass_state,
+    bwd_intra_lds_bytes,
     chunk_cumsum_staged_lds_bytes,
     chunk_cumsum_staged_supported,
     compute_out_lds_bytes,
@@ -170,6 +172,11 @@ def _state(device, H, G, P, N, L, rm, rn, ks, backward=False, state_f32=False, w
     return build_fwd_pass_state(
         get_gfx_runtime(), H, G, P, N, L, rm, rn, ks, backward, state_f32, wn
     )
+
+
+@functools.cache
+def _intra(device, H, G, P, N, L, kv_owned):
+    return build_bwd_intra(get_gfx_runtime(), H, G, P, N, L, kv_owned)
 
 
 @functools.cache
@@ -492,8 +499,9 @@ def _bmm_f32(a, b):
     return out.view(*lead, *out.shape[-2:])
 
 
-def _chunk_grads(x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, L):
-    """Per-chunk gradients from the chunk states and state gradients (fp32).
+def _chunk_grads_torch(x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, L):
+    """Per-chunk gradients from the chunk states and state gradients (fp32), all
+    in torch: the fallback when the fused intra-chunk kernels do not fit.
 
     Numerics: no small quantity is formed as a difference of large, separately
     rounded ones (the decay gradient's reverse cumsum is a direct suffix scan;
@@ -564,6 +572,80 @@ def _chunk_grads(x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, L):
     return flat(dx), da, _unchunked(db), _unchunked(dc), dD.reshape(H), flat(ddt)
 
 
+def _intra_fits(P, N, L):
+    lds = get_lds_capacity_bytes(get_gfx_runtime())
+    return L // 16 * 32 <= MAX_THREADS and bwd_intra_lds_bytes(P, N, L, True) <= lds
+
+
+def _chunk_grads(x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, L, stream):
+    """Per-chunk gradients. The [L, L] intra-chunk part runs in the two fused
+    bwd_intra kernels (source-owned: dx, dB, the dt term and m's column sums;
+    target-owned: dC and m's row sums); the state terms and the per-token decay
+    gradient stay in torch. See ``_chunk_grads_torch`` for the numerics."""
+    T, H, P = x.shape
+    G, N = b.shape[1], b.shape[2]
+    if not _intra_fits(P, N, L):
+        return _chunk_grads_torch(
+            x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, L
+        )
+    HPG, nc = H // G, T // L
+    dev = x.device.index
+    f32 = {"dtype": torch.float32}
+    dx_i, db_i, dc_i = (
+        x.new_empty(T, H, P, **f32),
+        x.new_empty(T, H, N, **f32),
+        x.new_empty(T, H, N, **f32),
+    )
+    ddt_i, mcol, mrow = (dt_ht.new_empty(H, T) for _ in range(3))
+    args = (x, dout, b, c, decay_ht, dt_ht)
+    _run_compiled(
+        _intra(dev, H, G, P, N, L, True), *args, dx_i, db_i, ddt_i, mcol, T, nc, stream
+    )
+    _run_compiled(
+        _intra(dev, H, G, P, N, L, False), *args, dc_i, dc_i, mrow, mrow, T, nc, stream
+    )
+
+    def grouped(t):  # [H, ...] -> [G, HPG, ...]
+        return t.view(G, HPG, *t.shape[1:])
+
+    def per_head(t):  # [G, ...] -> [G, 1, ...]
+        return t[:, None]
+
+    X, DO = grouped(_chunked(x, L).float()), grouped(_chunked(dout, L).float())
+    Bm, Cm = _chunked(b, L).float(), _chunked(c, L).float()  # [G, nc, L, N]
+    DT = grouped(dt_ht.view(H, nc, L))
+    dec = grouped(decay_ht.view(H, nc, L)) * math.log(2.0)
+    gl = dec[..., -1]
+    w_b = DT * torch.exp(gl[..., None] - dec)
+    hid, dhid = grouped(hiddens), grouped(dhiddens)
+
+    dx = DO * d.view(G, HPG, 1, 1, 1) + grouped(_chunked(dx_i, L))
+    dx = dx + (per_head(Bm) * w_b[..., None]) @ dhid.transpose(-1, -2)
+    u = X @ dhid
+    q = torch.exp(gl[..., None] - dec) * (u * per_head(Bm)).sum(-1)
+    ddt = grouped(ddt_i.view(H, nc, L)) + q
+    dD = (DO * X).sum((2, 3, 4))
+
+    v = DO @ hid
+    e_d = torch.exp(dec)[..., None]
+    dc = (v * e_d).sum(1) + grouped(_chunked(dc_i, L)).sum(1)
+    db = (u * w_b[..., None]).sum(1) + grouped(_chunked(db_i, L)).sum(1)
+
+    dd = (v * per_head(Cm) * e_d).sum(-1)
+    dd_shift = grouped(mrow.view(H, nc, L)) - grouped(mcol.view(H, nc, L)) - DT * q
+    dd_shift[..., -1] += (DT * q).sum(-1)
+    dd = dd + dd_shift - dd_shift.mean(-1, keepdim=True)
+    dd[..., -1] += (dhid * hid).sum((-1, -2)) * torch.exp(gl)
+    dd_rev = dd.flip(-1).cumsum(-1).flip(-1)  # suffix scan
+    ddt = ddt + dd_rev * a.view(G, HPG, 1, 1)
+    da = (DT * dd_rev).sum((2, 3)).reshape(H)
+
+    def flat(t):  # [G, HPG, nc, L, ...] -> [T, H, ...]
+        return _unchunked(t.reshape(H, *t.shape[2:]))
+
+    return flat(dx), da, _unchunked(db), _unchunked(dc), dD.reshape(H), flat(ddt)
+
+
 def _forward(x, dt, a, b, c, d, init_state, layout, chunk_size, config):
     with torch.cuda.device(x.device):
         stream = fx.Stream(torch.cuda.current_stream(x.device))
@@ -620,7 +702,7 @@ def _backward(x, dt, a, b, c, d, init_state, dout, dfinal, layout, chunk_size, c
             **fp32,
         )
         dx, da, db, dc, dd, ddt = _chunk_grads(
-            x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, chunk_size
+            x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, chunk_size, stream
         )
     return dx.to(x.dtype), ddt, da, db.to(b.dtype), dc.to(c.dtype), dd, dinit
 

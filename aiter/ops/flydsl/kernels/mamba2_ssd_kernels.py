@@ -839,3 +839,299 @@ def build_compute_out(
         )
 
     return launch
+
+
+def bwd_intra_lds_bytes(head_size, state_size, chunk_size, kv_owned):
+    """LDS of a bwd_intra block: transposed operand tiles plus decay / dt."""
+    rows = head_size + state_size if kv_owned else state_size
+    return rows * (chunk_size + 8) * 2 + 2 * chunk_size * 4
+
+
+def build_bwd_intra(
+    arch, num_heads, num_groups, head_size, state_size, chunk_size, kv_owned
+):
+    """Intra-chunk backward of one (chunk, head), split like an attention backward.
+
+    With cbr = C B^T, hm = dout x^T, seg[t, s] = exp2(d_t - d_s) for s <= t:
+    cb = cbr * seg, dcb = hm * dt_s * seg, m = dcb * cbr.
+
+    ``kv_owned`` (wave w owns source rows s): dx_s = dt_s * sum_t cb dout_t,
+    db_s = sum_t dcb C_t, ddt_s = sum_t cb * hm, mcol_s = sum_t m.
+    Otherwise (wave w owns target rows t): dc_t = sum_s dcb B_s, mrow_t = sum_s m.
+
+    The tiles are recomputed per role, never stored: each output row has one
+    writer. A tile is accumulated with the owned index on the lanes and the
+    contracted one on the slots, which is the A-operand layout (after one lane
+    exchange on gfx11), as in ``compute_out``. The fp32 tile goes into the WMMA
+    as a bf16 high / low pair, so these products keep near-fp32 accuracy.
+    """
+    H, G, P, N, L = num_heads, num_groups, head_size, state_size, chunk_size
+    HPG = H // G
+    W = wmma_layout(arch)
+    OK = W.op_k
+    NW = L // TILE
+    THREADS = NW * WAVE
+    NP, NN = P // TILE, N // TILE
+    assert P % TILE == 0 and N % TILE == 0 and L % TILE == 0 and THREADS <= MAX_THREADS
+
+    # Transposed operand tiles, rows padded by 8 elements: kv_owned stages
+    # dout^T [P][t] and C^T [N][t]; the target-owned role stages B^T [N][s].
+    XS = L + 8
+    T1_OFF = 0  # dout^T (kv_owned) or B^T
+    T2_OFF = T1_OFF + (P if kv_owned else N) * XS * 2  # C^T (kv_owned only)
+    DEC_OFF = T2_OFF + (N * XS * 2 if kv_owned else 0)
+    DT_OFF = DEC_OFF + L * 4
+    LDS_TOTAL = DT_OFF + L * 4
+    assert LDS_TOTAL == bwd_intra_lds_bytes(P, N, L, kv_owned)
+
+    @fx.struct
+    class SharedStorage:
+        buf: fx.Array[fx.Uint8, LDS_TOTAL, 16]
+
+    def stage_transposed(lds, rows_view, base, row_stride, width, off, tid):
+        """[L tokens][width] global (128-bit loads) -> LDS [width][L tokens]."""
+        for k in range_constexpr(L * width // 8 // THREADS):
+            u = tid + k * THREADS
+            tok, col = u // (width // 8), u % (width // 8) * 8
+            v = buf_copy_load(
+                rows_view, base + tok * row_stride + col, fx.BFloat16, unit_elems=8
+            )
+            for e in range_constexpr(8):
+                _lds_store(lds, off + ((col + e) * XS + tok) * 2, fx.BFloat16, v[e])
+
+    def a_operand(own, hi):
+        """Accumulator values (slots = contracted index) -> this lane's K run, as
+        a bf16 high / low pair."""
+        if const_expr(W.split_k):
+            vals = own
+        else:
+            other = [fx.Float32(v).shuffle_xor(16, WAVE) for v in own]
+            is_lo = hi == 0
+            vals = []
+            for si in range_constexpr(8):
+                vals.append(is_lo.select(own[si], other[si]))
+                vals.append(is_lo.select(other[si], own[si]))
+        v_hi = _bf16_vec(vals)
+        v_lo = _bf16_vec(
+            [fx.Float32(vals[k]) - fx.Float32(v_hi[k]) for k in range_constexpr(OK)]
+        )
+        return v_hi, v_lo
+
+    def col_sum(vals):
+        """Sum over the slots and both half-waves (the rows of a 16 x 16 tile)."""
+        tot = vals[0]
+        for v in vals[1:]:
+            tot = tot + v
+        return tot + tot.shuffle_xor(16, WAVE)
+
+    @flyc.kernel
+    def bwd_intra_kernel(
+        x: fx.Tensor,
+        dout: fx.Tensor,
+        b: fx.Tensor,
+        c: fx.Tensor,
+        decay: fx.Tensor,
+        dt_ht: fx.Tensor,
+        out1: fx.Tensor,  # dx (kv_owned) or dc, fp32 [T, H, *]
+        out2: fx.Tensor,  # db (kv_owned), fp32 [T, H, N]
+        vec1: fx.Tensor,  # ddt_intra (kv_owned) or mrow, fp32 [H, T]
+        vec2: fx.Tensor,  # mcol (kv_owned), fp32 [H, T]
+        num_tokens: Int32,
+    ):
+        x_rows = _row_view(x)
+        do_rows = _row_view(dout)
+        b_rows = _row_view(b)
+        c_rows = _row_view(c)
+        dec_r = ptr_buf_tensor(decay, fx.Float32)
+        dt_r = ptr_buf_tensor(dt_ht, fx.Float32)
+        o1_w = ptr_buf_tensor(out1, fx.Float32)
+        o2_w = ptr_buf_tensor(out2, fx.Float32)
+        v1_w = ptr_buf_tensor(vec1, fx.Float32)
+        v2_w = ptr_buf_tensor(vec2, fx.Float32)
+        lds = _lds_base(SharedStorage)
+
+        tid = fx.thread_idx.x
+        wave = tid // WAVE
+        lane = tid % WAVE
+        l16 = lane % 16
+        hi = lane // 16
+        k0 = W.k0(hi)
+        chunk = fx.block_idx.x
+        h = fx.block_idx.y
+        g = h // HPG
+        x_row, bc_row = H * P, G * N
+        t_chunk = chunk * L
+        xc = t_chunk * x_row + h * P  # chunk's first x / dout row
+        bcc = t_chunk * bc_row + g * N  # chunk's first B / C row
+        tok_base = h * num_tokens + t_chunk  # into decay / dt [h, t]
+
+        if const_expr(kv_owned):
+            stage_transposed(lds, do_rows, xc, x_row, P, T1_OFF, tid)
+            stage_transposed(lds, c_rows, bcc, bc_row, N, T2_OFF, tid)
+        else:
+            stage_transposed(lds, b_rows, bcc, bc_row, N, T1_OFF, tid)
+        if tid < L:
+            _lds_store(
+                lds, DEC_OFF + tid * 4, fx.Float32, fx.Float32(dec_r[tok_base + tid])
+            )
+            _lds_store(
+                lds, DT_OFF + tid * 4, fx.Float32, fx.Float32(dt_r[tok_base + tid])
+            )
+        gpu.barrier()
+
+        own0 = TILE * wave  # first owned row
+        o_lane = own0 + l16  # the owned row this lane's accumulator column is
+        d_o = _lds_load(lds, DEC_OFF + o_lane * 4, fx.Float32)
+
+        def tiles(j0):
+            """cbr and hm tiles with the owned index on the lanes, the other
+            (rows j0 .. j0 + 15) on the slots."""
+            if const_expr(kv_owned):  # rows t, lanes s: A = C / dout rows t
+                a1, b1, a2, b2 = c_rows, b_rows, do_rows, x_rows
+            else:  # rows s, lanes t: A = B / x rows s
+                a1, b1, a2, b2 = b_rows, c_rows, x_rows, do_rows
+            cbr = Vec.filled(8, 0.0, fx.Float32)
+            for kn in range_constexpr(NN):
+                a_op = _load_op(a1, bcc + (j0 + l16) * bc_row + TILE * kn + k0, OK)
+                b_op = _load_op(b1, bcc + o_lane * bc_row + TILE * kn + k0, OK)
+                cbr = _wmma(a_op, b_op, cbr)
+            hm = Vec.filled(8, 0.0, fx.Float32)
+            for kp in range_constexpr(NP):
+                a_op = _load_op(a2, xc + (j0 + l16) * x_row + TILE * kp + k0, OK)
+                b_op = _load_op(b2, xc + o_lane * x_row + TILE * kp + k0, OK)
+                hm = _wmma(a_op, b_op, hm)
+            return cbr, hm
+
+        if const_expr(kv_owned):
+            dt_o = _lds_load(lds, DT_OFF + o_lane * 4, fx.Float32)
+            accs = [Vec.filled(8, 0.0, fx.Float32) for _ in range_constexpr(NP + NN)]
+            accs.append(
+                Vec.filled(8, 0.0, fx.Float32)
+            )  # [ddt, mcol] partials in slots 0, 1
+            for jt, state in range(wave, NW, 1, init=accs):  # target tiles t >= s
+                a = _carried(state)
+                j0 = fx.Int32(jt) * TILE
+                cbr, hm = tiles(j0)
+                cb_v, dcb_v, ch, mm = [], [], [], []
+                for si in range_constexpr(8):
+                    t = j0 + W.acc_row(si, hi)
+                    d_t = _lds_load(lds, DEC_OFF + t * 4, fx.Float32)
+                    expo = (t >= o_lane).select(d_t - d_o, fx.Float32(float("-inf")))
+                    seg = expo.exp2()
+                    cbv = fx.Float32(cbr[si]) * seg
+                    dcbv = fx.Float32(hm[si]) * dt_o * seg
+                    cb_v.append(cbv)
+                    dcb_v.append(dcbv)
+                    ch.append(cbv * fx.Float32(hm[si]))
+                    mm.append(dcbv * fx.Float32(cbr[si]))
+                part = a[NP + NN]
+                part = Vec.from_elements(
+                    [
+                        fx.Float32(part[0]) + col_sum(ch),
+                        fx.Float32(part[1]) + col_sum(mm),
+                    ]
+                    + [fx.Float32(part[k]) for k in range_constexpr(2, 8)],
+                    fx.Float32,
+                )
+                cb_op = a_operand(cb_v, hi)
+                dcb_op = a_operand(dcb_v, hi)
+                for i in range_constexpr(NP):  # dx_s += cb^T dout: B = dout^T rows p
+                    b_op = _lds_load(
+                        lds,
+                        T1_OFF + ((TILE * i + l16) * XS + j0 + k0) * 2,
+                        fx.BFloat16,
+                        OK,
+                    )
+                    for part_op in cb_op:
+                        a[i] = _wmma(part_op, b_op, a[i])
+                for i in range_constexpr(NN):  # db_s += dcb^T C: B = C^T rows n
+                    b_op = _lds_load(
+                        lds,
+                        T2_OFF + ((TILE * i + l16) * XS + j0 + k0) * 2,
+                        fx.BFloat16,
+                        OK,
+                    )
+                    for part_op in dcb_op:
+                        a[NP + i] = _wmma(part_op, b_op, a[NP + i])
+                a[NP + NN] = part
+                results = yield a
+            res = _carried(results)
+            for si in range_constexpr(8):
+                s = own0 + W.acc_row(si, hi)
+                dt_s = _lds_load(lds, DT_OFF + s * 4, fx.Float32)
+                row = (t_chunk + s) * H + h
+                for i in range_constexpr(NP):
+                    o1_w[row * P + TILE * i + l16] = fx.Float32(res[i][si]) * dt_s
+                for i in range_constexpr(NN):
+                    o2_w[row * N + TILE * i + l16] = fx.Float32(res[NP + i][si])
+            if hi == 0:
+                v1_w[tok_base + o_lane] = fx.Float32(res[NP + NN][0])
+                v2_w[tok_base + o_lane] = fx.Float32(res[NP + NN][1])
+        else:
+            accs = [Vec.filled(8, 0.0, fx.Float32) for _ in range_constexpr(NN)]
+            accs.append(Vec.filled(8, 0.0, fx.Float32))  # mrow partial in slot 0
+            for js, state in range(0, wave + 1, 1, init=accs):  # source tiles s <= t
+                a = _carried(state)
+                j0 = fx.Int32(js) * TILE
+                cbr, hm = tiles(j0)
+                dcb_v, mm = [], []
+                for si in range_constexpr(8):
+                    s = j0 + W.acc_row(si, hi)
+                    d_s = _lds_load(lds, DEC_OFF + s * 4, fx.Float32)
+                    dt_s = _lds_load(lds, DT_OFF + s * 4, fx.Float32)
+                    expo = (s <= o_lane).select(d_o - d_s, fx.Float32(float("-inf")))
+                    dcbv = fx.Float32(hm[si]) * dt_s * expo.exp2()
+                    dcb_v.append(dcbv)
+                    mm.append(dcbv * fx.Float32(cbr[si]))
+                part = a[NN]
+                part = Vec.from_elements(
+                    [fx.Float32(part[0]) + col_sum(mm)]
+                    + [fx.Float32(part[k]) for k in range_constexpr(1, 8)],
+                    fx.Float32,
+                )
+                dcb_op = a_operand(dcb_v, hi)
+                for i in range_constexpr(NN):  # dc_t += dcb B: B = B^T rows n
+                    b_op = _lds_load(
+                        lds,
+                        T1_OFF + ((TILE * i + l16) * XS + j0 + k0) * 2,
+                        fx.BFloat16,
+                        OK,
+                    )
+                    for part_op in dcb_op:
+                        a[i] = _wmma(part_op, b_op, a[i])
+                a[NN] = part
+                results = yield a
+            res = _carried(results)
+            for si in range_constexpr(8):
+                t = own0 + W.acc_row(si, hi)
+                row = (t_chunk + t) * H + h
+                for i in range_constexpr(NN):
+                    o1_w[row * N + TILE * i + l16] = fx.Float32(res[i][si])
+            if hi == 0:
+                v1_w[tok_base + o_lane] = fx.Float32(res[NN][0])
+
+    @flyc.jit
+    def launch(
+        x: fx.Tensor,
+        dout: fx.Tensor,
+        b: fx.Tensor,
+        c: fx.Tensor,
+        decay: fx.Tensor,
+        dt_ht: fx.Tensor,
+        out1: fx.Tensor,
+        out2: fx.Tensor,
+        vec1: fx.Tensor,
+        vec2: fx.Tensor,
+        num_tokens: Int32,
+        num_chunks: Int32,
+        stream: fx.Stream,
+    ):
+        bwd_intra_kernel(
+            x, dout, b, c, decay, dt_ht, out1, out2, vec1, vec2, num_tokens
+        ).launch(
+            grid=(fx.Int64(num_chunks), H, 1),
+            block=(THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch
